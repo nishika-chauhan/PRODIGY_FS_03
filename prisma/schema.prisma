@@ -1,0 +1,264 @@
+// ============================================================================
+// Foothill Supply Co. — Database Schema
+// Prisma ORM schema targeting PostgreSQL.
+// Run: npx prisma migrate dev --name init
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------------------------
+// Enums
+// ----------------------------------------------------------------------------
+
+enum Role {
+  CUSTOMER
+  ADMIN
+}
+
+enum OrderStatus {
+  PENDING // created, awaiting payment confirmation
+  PAID // payment captured
+  FULFILLED // packed / ready for pickup / shipped
+  COMPLETED // delivered or picked up
+  CANCELLED
+  REFUNDED
+}
+
+enum FulfillmentMethod {
+  PICKUP
+  SHIPPING
+}
+
+// ----------------------------------------------------------------------------
+// User & Auth (compatible with NextAuth.js / Auth.js Prisma adapter)
+// ----------------------------------------------------------------------------
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String    @unique
+  emailVerified DateTime?
+  image         String?
+  passwordHash  String? // only used if credentials provider is enabled
+  role          Role      @default(CUSTOMER)
+
+  addresses Address[]
+  orders    Order[]
+  reviews   Review[]
+  accounts  Account[]
+  sessions  Session[]
+  cart      Cart?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([email])
+}
+
+// Standard Auth.js adapter models — required for OAuth session handling.
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+model Address {
+  id         String  @id @default(cuid())
+  // Nullable: guest checkouts create a standalone Address with no owning
+  // User. When a signed-in customer checks out, userId links it to their
+  // account so it can be reused/saved for next time.
+  userId     String?
+  fullName   String
+  line1      String
+  line2      String?
+  city       String
+  state      String
+  postalCode String
+  country    String  @default("US")
+  phone      String
+  isDefault  Boolean @default(false)
+
+  user   User?   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orders Order[]
+
+  @@index([userId])
+}
+
+// ----------------------------------------------------------------------------
+// Catalog
+// ----------------------------------------------------------------------------
+
+model Category {
+  id       String  @id @default(cuid())
+  name     String  @unique
+  slug     String  @unique
+  imageUrl String?
+
+  products Product[]
+
+  createdAt DateTime @default(now())
+}
+
+model Product {
+  id             String   @id @default(cuid())
+  name           String
+  slug           String   @unique
+  description    String   @db.Text
+  specifications Json? // free-form key/value spec sheet
+  priceCents     Int // stored in integer cents — never use floats for money
+  compareAtCents Int? // optional "was" price for showing a discount
+  currency       String   @default("usd")
+  images         String[] // ordered array of image URLs
+  sku            String   @unique
+  stockQuantity  Int      @default(0)
+  isLocalPickup  Boolean  @default(true)
+  isFeatured     Boolean  @default(false)
+  isArchived     Boolean  @default(false)
+
+  categoryId String
+  category   Category @relation(fields: [categoryId], references: [id])
+
+  reviews    Review[]
+  orderItems OrderItem[]
+  cartItems  CartItem[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([categoryId])
+  @@index([isFeatured])
+  @@index([name])
+}
+
+model Review {
+  id        String  @id @default(cuid())
+  productId String
+  // Nullable, mirroring Address/Order: reviews can be left without an
+  // account today. Once NextAuth is wired up, require userId for new
+  // reviews and use it to enforce "one review per user per product" via
+  // the unique index below (Postgres treats NULLs as distinct, so guest
+  // reviews never collide with each other under this constraint).
+  userId    String?
+  authorName String  // denormalized display name — the account's name, or a guest-entered name
+  rating    Int      // 1-5, enforced by Zod at the application layer
+  title     String
+  body      String   @db.Text
+  isVerifiedPurchase Boolean @default(false)
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  user    User?   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([productId])
+  @@unique([productId, userId])
+}
+
+// ----------------------------------------------------------------------------
+// Cart (server-persisted mirror of the client Zustand store, for logged-in users)
+// ----------------------------------------------------------------------------
+
+model Cart {
+  id     String @id @default(cuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  items CartItem[]
+
+  updatedAt DateTime @updatedAt
+}
+
+model CartItem {
+  id        String @id @default(cuid())
+  cartId    String
+  productId String
+  quantity  Int    @default(1)
+
+  cart    Cart    @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, productId])
+}
+
+// ----------------------------------------------------------------------------
+// Orders
+// ----------------------------------------------------------------------------
+
+model Order {
+  id                    String            @id @default(cuid())
+  orderNumber           String            @unique // human-readable tracking ID, e.g. FSC-2026-000123
+  userId                String?
+  guestEmail            String? // set when checkout happens without an account
+  status                OrderStatus       @default(PENDING)
+  fulfillmentMethod     FulfillmentMethod @default(SHIPPING)
+
+  subtotalCents Int
+  taxCents      Int
+  shippingCents Int
+  totalCents    Int
+
+  addressId String?
+  address   Address? @relation(fields: [addressId], references: [id])
+
+  stripePaymentIntentId String? @unique
+  stripeClientSecret    String? // never persisted long-term in production; shown here for architecture clarity
+
+  items OrderItem[]
+  user  User?       @relation(fields: [userId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([status])
+}
+
+model OrderItem {
+  id            String @id @default(cuid())
+  orderId       String
+  productId     String
+  productName   String // denormalized snapshot at time of purchase
+  unitPriceCents Int   // denormalized snapshot at time of purchase
+  quantity      Int
+
+  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id])
+
+  @@index([orderId])
+}
